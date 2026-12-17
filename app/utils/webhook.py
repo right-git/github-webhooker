@@ -12,6 +12,8 @@ from pydantic import ValidationError
 
 from app.models.webhook import CommandResult, CommandsConfig
 
+KILL_WAIT_SECONDS = 5
+
 
 class CommandExecutionError(RuntimeError):
     def __init__(
@@ -104,36 +106,63 @@ def _run_subprocess(
     command = args if isinstance(args, str) else " ".join(args)
     executable = "/bin/bash" if shell else None
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             args,
             cwd=cwd,
-            capture_output=True,
-            check=False,
             executable=executable,
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             shell=shell,
             text=True,
-            timeout=timeout_seconds,
-        )
-        result = CommandResult(
-            command=command,
-            returncode=completed.returncode,
-            stdout=completed.stdout,
-            stderr=completed.stderr,
         )
     except OSError as exc:
-        result = CommandResult(
-            command=command, returncode=127, stdout="", stderr=str(exc)
-        )
-    except subprocess.TimeoutExpired as exc:
-        result = CommandResult(
-            command=command,
-            returncode=124,
-            stdout=exc.stdout or "",
-            stderr=f"Command timed out after {timeout_seconds} seconds",
+        return (
+            CommandResult(command=command, returncode=127, stdout="", stderr=str(exc)),
+            cwd,
         )
 
-    return result, cwd
+    try:
+        stdout, stderr = process.communicate(timeout=timeout_seconds)
+        returncode = process.returncode
+    except subprocess.TimeoutExpired as exc:
+        _kill_process(process, command)
+        # The output so far comes as bytes, even with text=True.
+        stdout = exc.stdout or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", errors="replace")
+        stderr = f"Command timed out after {timeout_seconds} seconds"
+        returncode = 124
+
+    return (
+        CommandResult(
+            command=command, returncode=returncode, stdout=stdout, stderr=stderr
+        ),
+        cwd,
+    )
+
+
+def _kill_process(process: subprocess.Popen[str], command: str) -> None:
+    """Kill a timed-out command, but never wait for it without a limit.
+
+    `subprocess.run` and `with Popen(...)` do wait without a limit, for example
+    for a `sudo` command, which an ordinary user is not allowed to kill.
+    """
+    try:
+        process.kill()
+        process.wait(timeout=KILL_WAIT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.error(
+            "Timed-out webhook command could not be killed and may still run: "
+            "pid={} command='{}' error={}",
+            process.pid,
+            command,
+            exc,
+        )
+    finally:
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
 
 
 def _needs_shell(command: str) -> bool:

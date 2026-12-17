@@ -3,16 +3,22 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import shlex
+import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from collections import defaultdict
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi import BackgroundTasks
 from fastapi import HTTPException
+from loguru import logger
 
+from app.main import app
 from app.models.webhook import (
     CommandResult,
     CommandsConfig,
@@ -21,6 +27,7 @@ from app.models.webhook import (
     RateLimitConfig,
 )
 from app.routers import webhook
+from app.utils.deploy_queue import DeployQueue
 from app.utils.webhook import (
     CommandExecutionError,
     execute_commands,
@@ -142,6 +149,25 @@ class CommandExecutionTests(unittest.TestCase):
         self.assertEqual(error.exception.result.returncode, 7)
         self.assertEqual(len(error.exception.completed_results), 1)
 
+    def test_timed_out_command_that_refuses_the_kill_is_not_waited_for(self):
+        refused = []
+
+        def refuse_kill(process):
+            refused.append(process)
+            raise PermissionError("Operation not permitted")
+
+        with patch.object(subprocess.Popen, "kill", refuse_kill):
+            with self.assertRaises(CommandExecutionError) as error:
+                execute_commands(["sleep 1"], timeout_seconds=0.05)
+
+        still_running = refused[0].poll() is None
+        if still_running:
+            os.kill(refused[0].pid, signal.SIGKILL)
+            refused[0].wait()
+        self.assertTrue(still_running)
+        self.assertEqual(error.exception.result.returncode, 124)
+        self.assertIn("Command timed out", error.exception.result.stderr)
+
     def test_execute_commands_supports_shell_background_syntax(self):
         with tempfile.TemporaryDirectory() as tmp:
             pid_path = Path(tmp) / "backend.pid"
@@ -160,6 +186,7 @@ class CommandExecutionTests(unittest.TestCase):
 class WebhookHandlerTests(unittest.TestCase):
     def setUp(self):
         webhook._manual_rate_limits.clear()
+        webhook.deploy_queue = DeployQueue(pause_seconds=0)
 
     def test_handle_github_webhook_rejects_invalid_signature(self):
         scenario = GitHubWebhookCommand(
@@ -216,13 +243,11 @@ class WebhookHandlerTests(unittest.TestCase):
             return []
 
         async def call_handler():
-            background_tasks = BackgroundTasks()
             response = await webhook.handle_github_webhook(
                 scenario=scenario,
                 body=body,
                 signature_header=signature,
                 event_header="push",
-                background_tasks=background_tasks,
                 runner=runner,
             )
             self.assertEqual(calls, [])
@@ -231,7 +256,7 @@ class WebhookHandlerTests(unittest.TestCase):
                 "send_text",
                 side_effect=lambda text: notifications.append(text) or True,
             ):
-                await background_tasks()
+                await webhook.deploy_queue._worker
             return response
 
         response = asyncio.run(call_handler())
@@ -303,16 +328,14 @@ class WebhookHandlerTests(unittest.TestCase):
             raise AssertionError("runner must not be called")
 
         async def call_handler():
-            background_tasks = BackgroundTasks()
             response = await webhook.handle_github_webhook(
                 scenario=scenario,
                 body=body,
                 signature_header=signature,
                 event_header="push",
-                background_tasks=background_tasks,
                 runner=runner,
             )
-            await background_tasks()
+            self.assertIsNone(webhook.deploy_queue._worker)
             return response
 
         response = asyncio.run(call_handler())
@@ -341,7 +364,6 @@ class WebhookHandlerTests(unittest.TestCase):
                 body=body,
                 signature_header=signature,
                 event_header="push",
-                background_tasks=BackgroundTasks(),
                 runner=runner,
             )
             return response
@@ -379,7 +401,6 @@ class WebhookHandlerTests(unittest.TestCase):
                 body=body,
                 signature_header=signature,
                 event_header="pull_request",
-                background_tasks=BackgroundTasks(),
                 runner=runner,
             )
             return response
@@ -415,16 +436,14 @@ class WebhookHandlerTests(unittest.TestCase):
             return []
 
         async def call_handler():
-            background_tasks = BackgroundTasks()
             response = await webhook.handle_github_webhook(
                 scenario=scenario,
                 body=body,
                 signature_header=signature,
                 event_header="pull_request",
-                background_tasks=background_tasks,
                 runner=runner,
             )
-            await background_tasks()
+            await webhook.deploy_queue._worker
             return response
 
         response = asyncio.run(call_handler())
@@ -432,100 +451,147 @@ class WebhookHandlerTests(unittest.TestCase):
         self.assertEqual(response["status"], "success")
         self.assertEqual(calls, [["echo ok"]])
 
-    def test_handle_github_webhook_returns_conflict_while_background_task_is_pending(
-        self,
-    ):
-        scenario = GitHubWebhookCommand(
-            name="backend-deploy",
-            route="/webhooks/github/backend",
-            secret="secret",
-            commands=["sleep 1"],
+
+class DeployQueueTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        webhook._manual_rate_limits.clear()
+        self.queue = DeployQueue(pause_seconds=0)
+        self.log = []
+        self.notifications = []
+        self.gates = defaultdict(asyncio.Event)
+        for target, name, value in (
+            (webhook, "deploy_queue", self.queue),
+            (webhook.notification_service, "send_text", self.notifications.append),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def runner(self, commands):
+        """Logs start and end; the end waits until the test opens the gate."""
+        name = commands[0]
+        self.log.append(f"{name} start")
+        await self.gates[name].wait()
+        self.log.append(f"{name} end")
+        return []
+
+    async def push(self, name, commit="commit", runner=None):
+        body = json.dumps(
+            {"ref": "refs/heads/master", "head_commit": {"message": commit}}
+        ).encode("utf-8")
+        response = await webhook.handle_github_webhook(
+            scenario=GitHubWebhookCommand(
+                name=name, route=f"/github/{name}", secret="secret", commands=[name]
+            ),
+            body=body,
+            signature_header=github_signature("secret", body),
+            event_header="push",
+            runner=runner or self.runner,
         )
-        body = b'{"ref":"refs/heads/master","created":false,"deleted":false}'
-        signature = github_signature("secret", body)
+        await asyncio.sleep(0)
+        return response["run"]
 
-        async def runner(commands):
-            return []
-
-        async def call_twice():
-            background_tasks = BackgroundTasks()
-            await webhook.handle_github_webhook(
-                scenario=scenario,
-                body=body,
-                signature_header=signature,
-                event_header="push",
-                background_tasks=background_tasks,
-                runner=runner,
-            )
-
-            with self.assertRaises(HTTPException) as error:
-                await webhook.handle_github_webhook(
-                    scenario=scenario,
-                    body=body,
-                    signature_header=signature,
-                    event_header="push",
-                    background_tasks=BackgroundTasks(),
-                    runner=runner,
-                )
-            self.assertEqual(error.exception.status_code, 409)
-
-            await background_tasks()
-
-        asyncio.run(call_twice())
-
-    def test_background_command_error_releases_scenario_lock(self):
-        scenario = GitHubWebhookCommand(
-            name="backend-deploy",
-            route="/webhooks/github/backend",
-            secret="secret",
-            commands=["exit 1"],
+    async def manual(self, name):
+        response = await webhook.handle_manual_webhook(
+            scenario=ManualWebhookCommand(
+                name=name, route=f"/manual/{name}", password="pass", commands=[name]
+            ),
+            authorization_header="Basic " + base64.b64encode(b"u:pass").decode("ascii"),
+            client_id="127.0.0.1",
+            runner=self.runner,
         )
-        body = b'{"ref":"refs/heads/master","created":false,"deleted":false}'
-        signature = github_signature("secret", body)
-        result = CommandResult(
-            command="exit 1",
-            returncode=1,
-            stdout="",
-            stderr="failed",
+        return response["run"]
+
+    async def finish(self, *names):
+        for name in names:
+            self.gates[name].set()
+        await asyncio.wait_for(self.queue._worker, 5)
+
+    async def test_different_scenarios_run_one_at_a_time_in_order_of_arrival(self):
+        answers = [
+            await self.push("frontend"),
+            await self.manual("admin"),
+            await self.push("backend"),
+        ]
+        self.assertEqual(answers, ["started", "queued", "queued"])
+
+        await self.finish("backend", "admin", "frontend")
+
+        self.assertEqual(
+            self.log,
+            [
+                "frontend start",
+                "frontend end",
+                "admin start",
+                "admin end",
+                "backend start",
+                "backend end",
+            ],
         )
+
+    async def test_pushes_during_a_run_cause_one_more_run_with_newest_commit(self):
+        await self.push("frontend", "first")
+        self.assertEqual(await self.push("frontend", "second"), "queued")
+        await self.push("backend")
+        self.assertEqual(await self.push("frontend", "third"), "queued")
+
+        await self.finish("frontend", "backend")
+
+        self.assertEqual(
+            [line for line in self.log if line.endswith("start")],
+            ["frontend start", "frontend start", "backend start"],
+        )
+        self.assertEqual(len(self.notifications), 3)
+        self.assertIn("first", self.notifications[0])
+        self.assertIn("third", self.notifications[1])
+
+    async def test_failed_run_and_hanging_notification_do_not_block_the_next(self):
+        telegram_answers = threading.Event()
+        self.addCleanup(telegram_answers.set)
+        result = CommandResult(command="x", returncode=124, stdout="", stderr="")
 
         async def failing_runner(commands):
             raise CommandExecutionError(result=result, completed_results=[result])
 
-        async def successful_runner(commands):
-            return []
+        async def cancelled_runner(commands):
+            raise asyncio.CancelledError
 
-        async def run_test():
-            background_tasks = BackgroundTasks()
-            response = await webhook.handle_github_webhook(
-                scenario=scenario,
-                body=body,
-                signature_header=signature,
-                event_header="push",
-                background_tasks=background_tasks,
-                runner=failing_runner,
-            )
-            await background_tasks()
-            self.assertEqual(response["status"], "success")
+        with (
+            patch.object(webhook, "NOTIFY_TIMEOUT_SECONDS", 0.01),
+            patch.object(
+                webhook.notification_service,
+                "send_text",
+                lambda text: telegram_answers.wait(5),
+            ),
+        ):
+            await self.push("frontend", runner=failing_runner)
+            await self.push("admin", runner=cancelled_runner)
+            await self.push("backend")
+            await self.finish("backend")
+            self.assertFalse(telegram_answers.is_set())
+            telegram_answers.set()
 
-            next_tasks = BackgroundTasks()
-            next_response = await webhook.handle_github_webhook(
-                scenario=scenario,
-                body=body,
-                signature_header=signature,
-                event_header="push",
-                background_tasks=next_tasks,
-                runner=successful_runner,
-            )
-            await next_tasks()
-            self.assertEqual(next_response["status"], "success")
+        self.assertEqual(self.log, ["backend start", "backend end"])
 
-        asyncio.run(run_test())
+    async def test_app_shutdown_names_waiting_runs_and_does_not_start_them(self):
+        messages = []
+        sink = logger.add(messages.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, sink)
+
+        async with app.router.lifespan_context(app):
+            await self.push("frontend")
+            await self.push("backend")
+            await self.manual("admin")
+            self.gates["frontend"].set()
+
+        self.assertEqual(self.log, ["frontend start", "frontend end"])
+        self.assertIn("backend, admin", "".join(messages))
 
 
 class ManualWebhookHandlerTests(unittest.TestCase):
     def setUp(self):
         webhook._manual_rate_limits.clear()
+        webhook.deploy_queue = DeployQueue(pause_seconds=0)
 
     def test_handle_manual_webhook_requires_basic_password_prompt(self):
         scenario = ManualWebhookCommand(
@@ -570,16 +636,14 @@ class ManualWebhookHandlerTests(unittest.TestCase):
             return []
 
         async def call_handler():
-            background_tasks = BackgroundTasks()
             response = await webhook.handle_manual_webhook(
                 scenario=scenario,
                 authorization_header=authorization,
                 client_id="127.0.0.1",
-                background_tasks=background_tasks,
                 runner=runner,
             )
             self.assertEqual(calls, [])
-            await background_tasks()
+            await webhook.deploy_queue._worker
             return response
 
         response = asyncio.run(call_handler())

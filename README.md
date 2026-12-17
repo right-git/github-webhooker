@@ -73,7 +73,7 @@ GitHub branch filters prevent accidental deploys:
 
 `manual` entries create browser-openable routes. Open the configured `route` in
 the browser, enter any username and the configured `password`, and the service
-will schedule the commands in the background. Manual routes have an in-memory
+will put the commands into the deploy queue. Manual routes have an in-memory
 rate limit per route and client IP:
 
 - `rate_limit.requests` - allowed attempts in the window.
@@ -101,12 +101,34 @@ commands.
 6. Save the webhook.
 
 The service verifies `X-Hub-Signature-256` with HMAC SHA-256 before running any
-command. Invalid signatures return `401`. If the same scenario is already
-running, the endpoint returns `409`.
+command. Invalid signatures return `401`.
 
 After a valid request the API returns success immediately and runs configured
-commands in FastAPI `BackgroundTasks`. Command output, errors, and completion are
-logged after the response is already sent.
+commands in the background. Command output, errors, and completion are logged
+after the response is already sent.
+
+## Deploy Queue
+
+Only one scenario runs at a time, GitHub and manual together, in order of
+arrival. The `run` field of the response, the manual page, and the log say what
+happened to a trigger:
+
+- `started` - nothing was running, the commands start now.
+- `queued` - something is running, the scenario waits for its turn.
+
+Each scenario has at most one waiting run. Further triggers join it, and its
+notification shows the newest commit, so `commands` must fetch the latest state
+of the branch. A trigger for a scenario that is already running gets one more run
+afterwards. A failed or timed-out run does not stop the ones behind it.
+
+On a timeout only the command itself is killed. Processes it has started may go
+on working while the next scenario runs, and so may a `sudo` command, which the
+service is not allowed to kill; the log then names its pid.
+
+The queue lives in memory, so run the service as ONE uvicorn process, without
+`--workers`: every extra process would have its own queue. On shutdown (Ctrl-C)
+waiting runs are lost. The log names them in the line `waiting webhooks are lost`;
+trigger them again after the start.
 
 ## Telegram Notifications
 

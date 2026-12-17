@@ -17,6 +17,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         logger.info("Shutting down...")
+        await webhook.deploy_queue.stop()
 
 
 app = FastAPI(

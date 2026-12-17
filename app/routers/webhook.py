@@ -5,12 +5,12 @@ import html
 import hmac
 import json
 import re
-import threading
 import time
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Awaitable, Callable, Sequence
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from loguru import logger
 
@@ -23,6 +23,7 @@ from app.models.webhook import (
     WebhookCommandBase,
 )
 from app.service.notification import NotificationService
+from app.utils.deploy_queue import DeployQueue
 from app.utils.webhook import (
     CommandExecutionError,
     load_commands_config,
@@ -31,7 +32,8 @@ from app.utils.webhook import (
 )
 
 WebhookRunner = Callable[[Sequence[str]], Awaitable[list[CommandResult]]]
-_scenario_locks: dict[str, threading.Lock] = {}
+NOTIFY_TIMEOUT_SECONDS = 10
+deploy_queue = DeployQueue()
 _manual_rate_limits: dict[tuple[str, str], list[float]] = {}
 notification_service = NotificationService.from_telegram(
     settings.bot_token, settings.chat_id
@@ -63,7 +65,6 @@ async def handle_github_webhook(
     body: bytes,
     signature_header: str | None,
     event_header: str | None = None,
-    background_tasks: BackgroundTasks | None = None,
     runner: WebhookRunner = _run_configured_commands,
 ) -> dict:
     if not verify_github_signature(scenario.secret, body, signature_header):
@@ -89,29 +90,17 @@ async def handle_github_webhook(
             "reason": decision.reason,
         }
 
-    lock = _scenario_locks.setdefault(scenario.route, threading.Lock())
-    if not lock.acquire(blocking=False):
-        logger.warning("Webhook is already running: {}", scenario.name)
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "status": "error",
-                "message": "Webhook scenario is already running",
-                "name": scenario.name,
-            },
-        )
-
-    if background_tasks is None:
-        background_tasks = BackgroundTasks()
-
-    logger.info("GitHub webhook accepted: {}", scenario.name)
-    background_tasks.add_task(
-        _run_webhook_commands, scenario, lock, runner, decision.context
+    run = deploy_queue.add(
+        scenario.route,
+        scenario.name,
+        partial(_run_webhook_commands, scenario, runner, decision.context),
     )
+    logger.info("GitHub webhook accepted: name={} run={}", scenario.name, run)
     return {
         "status": "success",
         "message": "Webhook scenario accepted",
         "name": scenario.name,
+        "run": run,
     }
 
 
@@ -247,7 +236,6 @@ async def handle_manual_webhook(
     scenario: ManualWebhookCommand,
     authorization_header: str | None,
     client_id: str,
-    background_tasks: BackgroundTasks | None = None,
     runner: WebhookRunner = _run_configured_commands,
 ) -> dict:
     if not _allow_manual_request(scenario, client_id):
@@ -259,27 +247,17 @@ async def handle_manual_webhook(
     if not _verify_basic_password(scenario.password, authorization_header):
         raise _manual_auth_error()
 
-    lock = _scenario_locks.setdefault(scenario.route, threading.Lock())
-    if not lock.acquire(blocking=False):
-        logger.warning("Manual webhook is already running: {}", scenario.name)
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "status": "error",
-                "message": "Webhook scenario is already running",
-                "name": scenario.name,
-            },
-        )
-
-    if background_tasks is None:
-        background_tasks = BackgroundTasks()
-
-    logger.info("Manual webhook accepted: {}", scenario.name)
-    background_tasks.add_task(_run_webhook_commands, scenario, lock, runner)
+    run = deploy_queue.add(
+        scenario.route,
+        scenario.name,
+        partial(_run_webhook_commands, scenario, runner),
+    )
+    logger.info("Manual webhook accepted: name={} run={}", scenario.name, run)
     return {
         "status": "success",
         "message": "Manual webhook scenario accepted",
         "name": scenario.name,
+        "run": run,
     }
 
 
@@ -325,7 +303,6 @@ def _manual_auth_error() -> HTTPException:
 
 async def _run_webhook_commands(
     scenario: WebhookCommandBase,
-    lock: threading.Lock,
     runner: WebhookRunner,
     context: GitHubEventContext | None = None,
 ) -> None:
@@ -345,12 +322,18 @@ async def _run_webhook_commands(
     else:
         logger.info("Webhook completed: {}", scenario.name)
         await _notify(_success_message(scenario, results, context))
-    finally:
-        lock.release()
 
 
 async def _notify(text: str) -> None:
-    await asyncio.to_thread(notification_service.send_text, text)
+    # The next deploy waits for this, so neither a slow nor a broken Telegram may
+    # hold it. Only the error type is logged: its text can contain the bot token.
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(notification_service.send_text, text),
+            NOTIFY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        logger.warning("Webhook notification failed: {}", type(exc).__name__)
 
 
 def _success_message(
@@ -477,13 +460,12 @@ def create_router(config: CommandsConfig) -> APIRouter:
 
 
 def _github_endpoint(scenario: GitHubWebhookCommand):
-    async def endpoint(request: Request, background_tasks: BackgroundTasks):
+    async def endpoint(request: Request):
         return await handle_github_webhook(
             scenario=scenario,
             body=await request.body(),
             signature_header=request.headers.get("X-Hub-Signature-256"),
             event_header=request.headers.get("X-GitHub-Event"),
-            background_tasks=background_tasks,
         )
 
     endpoint.__name__ = f"github_webhook_{scenario.name.replace('-', '_')}"
@@ -491,17 +473,16 @@ def _github_endpoint(scenario: GitHubWebhookCommand):
 
 
 def _manual_endpoint(scenario: ManualWebhookCommand):
-    async def endpoint(request: Request, background_tasks: BackgroundTasks):
+    async def endpoint(request: Request):
         client_id = request.client.host if request.client else "unknown"
         response = await handle_manual_webhook(
             scenario=scenario,
             authorization_header=request.headers.get("Authorization"),
             client_id=client_id,
-            background_tasks=background_tasks,
         )
         return HTMLResponse(
             f"<html><body><h1>{response['message']}</h1>"
-            f"<p>{response['name']}</p></body></html>"
+            f"<p>{response['name']}: {response['run']}</p></body></html>"
         )
 
     endpoint.__name__ = f"manual_webhook_{scenario.name.replace('-', '_')}"
